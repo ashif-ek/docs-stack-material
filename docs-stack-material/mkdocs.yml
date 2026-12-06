@@ -61,6 +61,7 @@ nav:
       - Local Development: guides/local-development.md
       - Deployment: guides/deployment.md
       - Customization: guides/customization.md
+      - Client E-commerce Guidance: guides/client-ecommerce-guidance.md
   - API:
       - Overview: api/overview.md
       - Authentication: api/authentication.md
