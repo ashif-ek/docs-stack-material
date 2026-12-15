@@ -1,8 +1,13 @@
+---
+title: Scalable E-commerce with Next.js and PostgreSQL
+description: Plan and launch a cost-efficient Next.js store with PostgreSQL, reliable checkout, product SEO, structured data, monitoring and a monthly budget.
+---
+
 # Building a Cost-Efficient, Scalable E-commerce Platform
 
-> **A practical engineering guide to designing, building, deploying, securing, and maintaining modern e-commerce applications for real-world clients.**
+Follow a retailer selling a 750 ml steel bottle from catalog import to the first refund. The same SKU drives the search listing, product page, checkout and warehouse pick list.
 
-**Target Audience:** Freelance developers, full-stack engineers, small development agencies, and engineers building production commerce systems for business clients.
+Start with [discovery](#discovery-and-scope), trace the [payment flow](#35-payment-processing-webhook-lifecycle), or jump to [storefront SEO](#12-storefront-seo) and [launch checks](#13-launch-and-ongoing-operations).
 
 !!! abstract "Core Philosophy"
     **"Build the simplest architecture that reliably solves the client's current business problem, while preserving a clear path for future growth."**
@@ -15,6 +20,20 @@
 
 ### Hypothetical Client Profile
 A small-to-medium retail business launching an online storefront. They need a reliable, fast, SEO-friendly store that their internal team can manage without constant developer intervention, while keeping monthly infrastructure costs predictable.
+
+### Discovery and scope
+
+Ask the retailer to walk through a real order and a return before quoting. Agree on tests the client can perform.
+
+| Decision | Example launch scope | Acceptance test |
+| --- | --- | --- |
+| Catalog | One warehouse, one currency, one SKU per size and color | Import the same file twice and get one row per SKU |
+| Delivery | Domestic shipping by postcode and weight | Check a local address, a remote zone and an unsupported postcode |
+| Pricing | Client supplies tax rules, coupon limits and rounding examples | Match checkout and invoice totals to an approved order |
+| Operations | Staff pick paid orders and inspect returns | Staff can ship, refund and reconcile a test order |
+| Migration | Preserve existing search traffic | Each valuable old URL reaches its equivalent in one redirect |
+
+Compare the cost of configuring a hosted store with a custom build. If custom development wins, deliver one complete purchase before adding loyalty points or recommendations.
 
 ### Business Requirements
 - **Catalog & Discovery:** Product catalog with categories, variants (size, color, SKU), image galleries, search, filtering, sorting, descriptions, and SEO metadata.
@@ -71,7 +90,7 @@ A small-to-medium retail business launching an online storefront. They need a re
 - **Supabase Storage** is simpler for general file uploads (PDFs, invoices) if you already use Supabase, though it lacks Cloudinary's advanced on-the-fly image transformation pipeline.
 
 #### Next.js Server-Side vs. Dedicated Backend (FastAPI / Django)
-- **Next.js Server Actions & Route Handlers** handle 90% of SMB e-commerce needs (catalog queries, cart mutations, checkout initiation, webhook handlers) with zero extra servers.
+- **Next.js Server Actions & Route Handlers** can handle catalog queries, cart mutations, checkout initiation and payment callbacks within the storefront deployment.
 - **Dedicated Backend (FastAPI / Django)** becomes justified when you need long-running background jobs (e.g., heavy ML recommendations, bulk ERP inventory syncs), WebSockets, or complex Python data pipelines.
 
 ---
@@ -156,23 +175,27 @@ sequenceDiagram
     Customer->>Gateway: Complete Payment
     Gateway-->>Server: POST /api/webhooks/payment (Signed)
     Server->>Server: Verify Webhook Signature
-    Server->>DB: Check payment_events for idempotency
-    Server->>DB: Transaction: Mark Order CONFIRMED + Decrement Inventory
-    Server->>Customer: Send Order Confirmation via Resend
+    Server->>DB: Match payment ID, amount and currency
+    Server->>DB: Transaction: Claim event, lock order and allocate stock
+    Server-->>Gateway: Acknowledge committed result
+    Server->>Customer: Worker sends queued email for confirmed orders
 ```
 
 ### 3.6 Order Creation & Inventory Update (Concurrency Safe)
 
 ```mermaid
 flowchart TD
-    Start["Webhook: Payment Succeeded"] --> Idemp{"Event ID already in payment_events?"}
-    Idemp -- "Yes" --> Ack["Return 200 OK (Ignore Duplicate)"]
-    Idemp -- "No" --> Tx["BEGIN TRANSACTION"]
-    Tx --> Lock["Lock inventory rows (SELECT ... FOR UPDATE)"]
+    Start["Verified payment"] --> Tx["Begin transaction and claim unique event"]
+    Tx --> Match{"New matching payment for locked pending order?"}
+    Match -- "Duplicate" --> Commit
+    Match -- "Mismatch or late charge" --> Review["Record exception and queue review"]
+    Review --> Commit
+    Match -- "Yes" --> Lock["Lock inventory rows in SKU order"]
     Lock --> Check{"available_qty >= order_qty?"}
-    Check -- "No" --> Alert["Mark Order NEEDS_REVIEW & Trigger Refund/Alert"]
+    Check -- "No" --> Alert["Set NEEDS_REVIEW and queue refund review"]
+    Alert --> Commit
     Check -- "Yes" --> Deduct["Update inventory & Insert inventory_movements"]
-    Deduct --> Confirm["Update Order status = CONFIRMED"]
+    Deduct --> Confirm["Set CONFIRMED and queue email"]
     Confirm --> Commit["COMMIT TRANSACTION"]
 ```
 
@@ -210,7 +233,7 @@ flowchart TD
 erDiagram
     users ||--o| user_profiles : has
     users ||--o{ addresses : owns
-    users ||--o{ orders : places
+    users |o--o{ orders : places
     users ||--o{ carts : has
     users ||--o{ wishlists : owns
     categories ||--o{ products : contains
@@ -226,6 +249,8 @@ erDiagram
 ```
 
 ### Sample PostgreSQL Schema (Core Transactional Tables)
+
+This excerpt assumes existing `users` and `categories` tables with UUID keys. Add payment, event, stock movement and job tables before implementing fulfillment.
 
 ```sql
 -- Money is stored in integer minor units (e.g., cents/paise) to avoid floating-point errors.
@@ -260,7 +285,7 @@ CREATE TABLE orders (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID REFERENCES users(id),
     guest_email TEXT,
-    status TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED', 'REFUNDED')),
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'NEEDS_REVIEW', 'CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED', 'REFUNDED')),
     total_minor INTEGER NOT NULL CHECK (total_minor >= 0),
     currency CHAR(3) NOT NULL DEFAULT 'USD',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -345,7 +370,13 @@ export async function POST(req: NextRequest) {
   }
 
   if (event.type === "payment_intent.succeeded") {
-    await fulfillOrderTransaction(event.id, event.data.object.metadata.orderId);
+    const payment = event.data.object;
+    await fulfillOrderTransaction({
+      eventId: event.id,
+      paymentId: payment.id,
+      amountMinor: payment.amount_received,
+      currency: payment.currency.toUpperCase(),
+    });
   }
 
   return NextResponse.json({ received: true }, { status: 200 });
@@ -361,9 +392,15 @@ export async function POST(req: NextRequest) {
 - **Server-Side Calculation:** **Never trust the frontend to send prices, discounts, or totals.** Always recompute subtotal, coupon discount, shipping, and tax on the server from PostgreSQL before creating the payment intent.
 
 ### Order State Machine
-- `PENDING` $\to$ `CONFIRMED` (via verified payment webhook) or `CANCELLED` (timeout/user cancel).
-- `CONFIRMED` $\to$ `PROCESSING` $\to$ `SHIPPED` $\to$ `DELIVERED`.
-- `CONFIRMED` / `DELIVERED` $\to$ `REFUNDED` (via admin-initiated refund + webhook confirmation).
+
+1. **Create a pending order.** Snapshot shipping, tax, discounts and line totals. Reuse a stable idempotency key for retries of the same payment attempt. Save the provider payment ID before handing control to the buyer.
+2. **Process payment.** Claim the provider and event ID under a unique constraint inside the transaction. Skip duplicates. Lock the order and verify the payment, amount, currency and pending state even for a new event ID. Send late charges on cancelled orders to review.
+3. **Confirm and dispatch.** Deduct all lines together and insert a confirmation job in the same transaction. Roll back on database failure and return a retryable error. A worker retries delivery using a stable job key without repeating the stock deduction.
+4. **Ship and reconcile.** Move confirmed orders through processing, shipped and delivered. Save tracking and quantities. Compare captured payments and refunds with the ledger daily. Investigate unmatched charges before shipping.
+5. **Handle returns.** Link each refund to its payment and returned lines. Count pending refunds against the refundable balance. Track partial refunds separately from shipment status. Mark a full refund complete after provider confirmation. Restock only inspected, sellable units.
+
+!!! warning "Two buyers pay for the last bottle"
+    This design allocates stock after payment. One buyer receives confirmation. The second order enters `NEEDS_REVIEW` and requires a refund if the store cannot fulfill it. For scarce items, reserve stock atomically before payment, expire abandoned holds and consume each valid hold once.
 
 ---
 
@@ -422,17 +459,19 @@ jobs:
 
 ### Illustrative Monthly Cost Model
 
-| Service | Early-Stage Store | Growing Store | Higher-Traffic Store |
-| :--- | :--- | :--- | :--- |
-| **Vercel** | \$0 (Hobby)* / \$20 (Pro) | \$20/mo (Pro) | \$20+ (Pro + usage) |
-| **Neon / Supabase** | \$0–\$19/mo | \$19–\$25/mo | \$50–\$100+/mo |
-| **Sanity CMS** | \$0 (Free) | \$0–\$15/seat | \$15+/seat |
-| **Cloudinary** | \$0 (Free) | \$0–\$89/mo | \$89+/mo |
-| **Resend** | \$0 (Free tier) | \$20/mo | \$20–\$90/mo |
-| **Domain** | ~\$12–\$15/yr | ~\$12–\$15/yr | ~\$12–\$15/yr |
-| **Payments** | ~2–2.9% + fixed fee/tx | ~2–2.9% + fixed fee/tx | Volume-negotiated |
+Use current commercial quotes when preparing a proposal. The following invented inputs show how to separate infrastructure from transaction fees.
 
-*\*Note: Vercel's Hobby plan is strictly for non-commercial personal projects; commercial client stores require Vercel Pro (\$20/mo). Always verify current pricing on official provider pages.*
+| Input | Example calculation | Monthly cost |
+| --- | --- | ---: |
+| Hosting, database and backups | Fixed plans | USD 60 |
+| CMS, email, monitoring and domain | Monthly equivalent | USD 20 |
+| Extra image delivery | 100 GB above allowance at USD 0.10/GB | USD 10 |
+| Payment processing | 500 orders at USD 40 each, assuming 2.5% plus USD 0.30 per order | USD 650 |
+| **Total** | **USD 90 infrastructure plus processing** | **USD 740** |
+
+At 500 paid orders, infrastructure costs USD 0.18 per order. Including processing brings that to USD 1.48. Budget separately for maintenance labor, shipping, returns and taxes. At 250 orders with unchanged infrastructure spend, infrastructure alone rises to USD 0.36 per order.
+
+Set alerts at 75% and 90% of the agreed infrastructure budget. If delivery costs rise, compare bytes per product view and cache hits before changing plans. If checkout slows, inspect database lock waits, pool saturation and provider latency separately.
 
 ---
 
@@ -463,3 +502,148 @@ jobs:
 - **Choose Shopify / WooCommerce** when the client has standard retail needs, limited budget, and no custom checkout or complex ERP integration requirements.
 - **Choose Django or FastAPI** as a dedicated backend when the system requires heavy Python data processing, complex background workers, or multi-channel APIs beyond Next.js serverless limits.
 - **Skip Sanity CMS** if the store has minimal editorial content and a simple PostgreSQL-backed admin form is sufficient.
+
+---
+
+## 12. Storefront SEO
+
+### Map search intent to a page
+
+Ask support what customers ask before buying. Combine those questions with internal search terms and existing Search Console queries. Assign each distinct need to one primary page.
+
+| Shopper query | Destination | What earns the click and helps the buyer |
+| --- | --- | --- |
+| stainless steel bottles | `/categories/steel-bottles` | Compare capacities, lid styles and prices, then link to each product |
+| Trail 750 ml blue bottle | `/products/trail-750-blue` | Show the exact SKU, photos, price, availability, delivery estimate and return terms |
+| which bottle fits my backpack | `/guides/bottle-sizing` | Give measured diameters and a pocket measuring guide with links to suitable models |
+
+Link from home to the category and from there to each product using ordinary `<a href>` links. Include a visible breadcrumb back to the category. Link the sizing guide near the size selector. A shopper should be able to find the bottle without using site search.
+
+For the product, use a descriptive title such as **Trail 750 ml Blue Stainless Steel Bottle | Ridge**. Write a short description using verified details. Show the dimensions, lid type and care instructions in readable HTML. Use image alt text such as “Blue Trail bottle with the flip lid open” for that view. Give decorative images empty alt text.
+
+### Decide which URLs belong in search
+
+| URL or condition | Storefront behavior |
+| --- | --- |
+| Published product or category | Return 200, use an absolute self-canonical URL and include it in the sitemap |
+| Tracking parameters | Point the canonical to the equivalent clean page and use clean internal links |
+| Color or size | For a single shared page, let a URL preselect the variant and canonicalize to the base product. For distinct pages like the blue bottle, provide unique content, matching offers and self-canonicals |
+| Pagination | Give each page a URL and its own canonical. Provide sequential links even when the UI uses infinite scroll |
+| Filters and sorting | Promote useful combinations to curated categories. Avoid generating links to every possible combination. Use `noindex` on crawlable utility results that should stay out of search |
+| Cart, checkout and internal search | Exclude from the sitemap and apply `noindex`. Require authentication and authorization for private order and account data |
+| Temporarily sold out | Keep the useful page live, show alternatives and update the offer to `OutOfStock` |
+| Permanently retired | Redirect to a genuine equivalent with 301. Otherwise retain a useful archive or return 404/410 and remove obsolete links and sitemap entries |
+
+Google needs to crawl a page to read its `noindex` directive. Check the [indexing guidance](https://developers.google.com/search/docs/crawling-indexing/block-indexing), [e-commerce URL examples](https://developers.google.com/search/docs/specialty/ecommerce/designing-a-url-structure-for-ecommerce-sites) and [pagination patterns](https://developers.google.com/search/docs/specialty/ecommerce/pagination-and-incremental-page-loading) when reviewing routing rules.
+
+### Implement product metadata and structured data
+
+In `app/products/[slug]/page.tsx`, load one published product snapshot for the metadata, visible page and offer. Return a real 404 for an unknown slug. The example assumes one independently listed SKU per page, a trusted production origin and USD prices stored in cents.
+
+```tsx
+import type { Metadata } from "next";
+
+type Listing = {
+  slug: string;
+  sku: string;
+  name: string;
+  summary: string;
+  imageUrl: string;
+  priceMinor: number;
+  available: number;
+};
+
+function productUrl(p: Listing) {
+  return "https://shop.example.com/products/" + encodeURIComponent(p.slug);
+}
+
+export function listingMetadata(p: Listing): Metadata {
+  const url = productUrl(p);
+  return {
+    title: p.name + " | Ridge",
+    description: p.summary,
+    alternates: { canonical: url },
+    openGraph: { url, title: p.name, description: p.summary, images: [p.imageUrl] },
+  };
+}
+
+export function ProductSchema({ product: p }: { product: Listing }) {
+  const data = {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    name: p.name,
+    description: p.summary,
+    sku: p.sku,
+    image: [p.imageUrl],
+    offers: {
+      "@type": "Offer",
+      url: productUrl(p),
+      priceCurrency: "USD",
+      price: (p.priceMinor / 100).toFixed(2),
+      availability: p.available > 0
+        ? "https://schema.org/InStock"
+        : "https://schema.org/OutOfStock",
+    },
+  };
+  return (
+    <script
+      type="application/ld+json"
+      dangerouslySetInnerHTML={{ __html: JSON.stringify(data).replace(/</g, "\\u003c") }}
+    />
+  );
+}
+```
+
+Keep these helpers in a separate module. Return `listingMetadata(product)` from the route's `generateMetadata` and render `<ProductSchema product={product} />` beside the visible product details. Replace the example origin and brand. For a multi-currency store, format each amount using its currency's minor-unit exponent.
+
+**Acceptance test.** Publish SKU `TRAIL-750-BLU` with `price_minor = 2499` and one unit. Check that the page, JSON-LD and checkout all show USD 24.99. Buy the last unit. After commit, invalidate the product and category caches, update any Merchant Center feed and verify that the page and offer both show sold out. Test a restock in reverse.
+
+Use the [Next.js JSON-LD guide](https://nextjs.org/docs/app/guides/json-ld) and [Google merchant listing requirements](https://developers.google.com/search/docs/appearance/structured-data/merchant-listing) for implementation details. Run the rendered page through the [Rich Results Test](https://search.google.com/test/rich-results). Valid markup establishes eligibility without guaranteeing a search feature.
+
+### Publishing and migration checklist
+
+1. Stage catalog imports by SKU. Flag missing images, invalid prices and duplicate keys. Preview additions and removals. Separate editorial imports from stock updates so a stale file cannot undo sales.
+2. Generate `app/sitemap.ts` from published canonical URLs, including categories and buying guides. Use meaningful modification dates. Reference the sitemap in `app/robots.ts`. Keep previews access-controlled.
+3. Export old landing URLs before migration. Map them to new destinations, update internal links and test for chains, loops and redirects to unrelated pages.
+4. Verify the production domain in the client's [Search Console](https://search.google.com/search-console/about). Submit the sitemap and inspect a category, a deep product and a redirected URL. Compare Google's selected canonical with the intended one.
+5. If using Merchant Center, keep a stable item ID per SKU. Check the landing URL, image, currency, price and stock against the feed after promotions and imports. Assign a staff member to review rejected items.
+
+### Mobile performance
+
+Measure category and product templates separately. At the 75th percentile of real visits, aim for LCP within 2.5 seconds, INP within 200 ms and CLS at or below 0.1. Review mobile and desktop independently using the [Core Web Vitals guidance](https://web.dev/articles/vitals).
+
+- **Slow main image (LCP)** — serve a correctly sized image in the initial HTML and avoid lazy-loading the main product photo.
+- **Slow interactions (INP)** — profile variant selection and cart updates. Defer nonessential chat and analytics work.
+- **Layout shifts (CLS)** — reserve space for photos, promotions and delivery messages before they load.
+
+---
+
+## 13. Launch and ongoing operations
+
+### Release rehearsal
+
+| When | Owner | Evidence required |
+| --- | --- | --- |
+| Before cutover | Engineer | Restore a backup into an isolated database, record elapsed time and verify sample orders and stock |
+| Before cutover | Store manager | Complete a mobile guest order, failed payment, retry, shipment and return in test mode |
+| At cutover | Engineer | Pause old writes, reconcile final stock and order changes, switch traffic and check production indexing directives |
+| First hour | Engineer and manager | Verify an authorized live purchase, webhook, inventory movement, confirmation email and refund |
+| First week | Marketing | Review indexed pages, broken links, feed errors and organic landing pages against the pre-launch baseline |
+
+If payments succeed without orders, pause checkout and preserve incoming payment records. Roll back the application to a compatible release, reconcile provider transactions against the database and replay missing work idempotently. Verify a complete purchase before reopening. Restoring an old database over new orders can lose sales.
+
+### Measure discovery through purchase
+
+Track `view_item_list`, `select_item`, `view_item`, `add_to_cart`, `begin_checkout`, `purchase` and `refund`. Use the same SKU throughout. Record a purchase from confirmed payment with a stable transaction ID. Reloading a thank-you page must leave the purchase count unchanged. Keep names, emails and addresses out of analytics.
+
+For example, 1,000 organic landing sessions, 80 sessions with a cart addition, 40 with checkout started and 24 with a purchase give an **8% add-to-cart rate**, **60% checkout completion** and **2.4% session conversion**. Count each session once per step and use the same cohort and time window.
+
+| Weekly observation | First investigation |
+| --- | --- |
+| Impressions fall after migration | Inspect redirects, response codes, canonical selection and accidental indexing blocks |
+| Impressions hold but clicks drop | Compare query mix, position, titles and offer accuracy by page |
+| Product visits hold but cart additions fall | Check stock by variant, mobile controls and delivery information |
+| Checkout starts hold but purchases fall | Compare payment failures and shipping quotes with confirmed database orders |
+| Analytics sales fall while paid orders hold | Check consent state, event delivery and transaction ID deduplication |
+
+At handover, have the client publish a SKU, change its price, verify its search preview, issue a refund and find the monthly bill. Record the owner and escalation contact for each workflow. Review search performance weekly and infrastructure cost per paid order monthly.
